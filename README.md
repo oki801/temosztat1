@@ -1,0 +1,1 @@
+# temosztat1
