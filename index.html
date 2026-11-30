@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="hu"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Termosztát távoli</title></head><body>
+<script>window.TAVOLI = true;</script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+/* Távoli (felhős MQTT) kiegészítő a termosztát weblapjához.
+   A termosztat.js az ESPHome web_server SSE-jére és REST-jére épül; itt ezeket cseréljük MQTT-re:
+   - az EventSource helyett az MQTT <prefix>/state témát figyeljük és abból állítunk elő "state" eseményeket,
+   - a POST /climate/.../set?... hívásokat MQTT parancsokká (<prefix>/cmd/...) fordítjuk.
+   A belépési adatok (WSS cím, felhasználó, jelszó, téma-előtag) a telefon böngészőjében, a localStorage-ban vannak,
+   nem a fájlban. */
+(function () {
+  var KEY = "tavoli_cfg", cfg = null, es = null, client = null;
+  try { cfg = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (x) {}
+
+  function ev(d) { if (es && es.l.state) es.l.state({ data: JSON.stringify(d) }); }
+  function pushState(s) {
+    ev({ id: "climate/Klíma", domain: "climate", name: "Klíma", mode: String(s.mode || "off").toUpperCase(),
+         fan_mode: String(s.fan || "auto").toUpperCase(), target_temperature: String(s.target), current_temperature: String(s.cur) });
+    ev({ id: "sensor/Aktív szobahőmérséklet", name: "Aktív szobahőmérséklet", value: s.cur });
+    ev({ id: "sensor/Aktív páratartalom", name: "Aktív páratartalom", value: s.hum });
+    if (s.hy !== undefined && s.hy !== null) ev({ id: "number/Hiszterézis", name: "Hiszterézis", value: s.hy });
+    ev({ id: "text_sensor/Hatás-visszajelzés", name: "Hatás-visszajelzés", value: s.fb || "" });
+  }
+
+  function form(msg) {
+    var c = cfg || {};
+    var d = document.createElement("div");
+    d.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:99;padding:16px";
+    d.innerHTML = '<form style="background:#1d1d22;color:#eee;border-radius:16px;padding:20px;max-width:360px;width:100%;font:15px system-ui,sans-serif">' +
+      '<h3 style="margin:0 0 8px">MQTT beállítások</h3><div style="color:#f59;min-height:18px;margin-bottom:6px;font-size:13px">' + (msg || "") + '</div>' +
+      '<label>WSS cím (pl. wss://xxxx.emqxsl.com:8084/mqtt)<input name="url" style="width:100%;margin:4px 0 10px;padding:8px;box-sizing:border-box"></label>' +
+      '<label>Felhasználó<input name="user" autocomplete="username" style="width:100%;margin:4px 0 10px;padding:8px;box-sizing:border-box"></label>' +
+      '<label>Jelszó<input name="pass" type="password" autocomplete="current-password" style="width:100%;margin:4px 0 10px;padding:8px;box-sizing:border-box"></label>' +
+      '<label>Téma-előtag<input name="prefix" style="width:100%;margin:4px 0 14px;padding:8px;box-sizing:border-box"></label>' +
+      '<button style="width:100%;padding:12px;border:0;border-radius:10px;background:#ff9a4d;font:inherit;font-weight:600">Mentés</button></form>';
+    document.body.appendChild(d);
+    var f = d.firstChild;
+    f.url.value = c.url || ""; f.user.value = c.user || ""; f.pass.value = c.pass || ""; f.prefix.value = c.prefix || "midea-nest-termosztat";
+    f.onsubmit = function (e) {
+      e.preventDefault();
+      var n = { url: f.url.value.trim(), user: f.user.value.trim(), pass: f.pass.value, prefix: f.prefix.value.trim().replace(/\/+$/, "") };
+      try { localStorage.setItem(KEY, JSON.stringify(n)); } catch (x) {}
+      location.reload();
+    };
+  }
+
+  function connect() {
+    if (!cfg || !cfg.url) { form(""); return; }
+    var P = cfg.prefix || "midea-nest-termosztat";
+    client = mqtt.connect(cfg.url, { username: cfg.user, password: cfg.pass, reconnectPeriod: 3000, connectTimeout: 8000,
+                                     clientId: "tavoli-" + Math.random().toString(16).slice(2, 10) });
+    client.on("connect", function () {
+      client.subscribe([P + "/state", P + "/online"]);
+      if (es.onopen) es.onopen();
+    });
+    client.on("close", function () { if (es.onerror) es.onerror(); });
+    client.on("error", function (e) { var m = String(e && e.message || e); if (/auth|not authorized|identifier/i.test(m)) form("Belépési hiba: " + m); });
+    client.on("message", function (t, b) {
+      var txt = b.toString();
+      if (t === P + "/online") { if (txt === "0" && es.onerror) es.onerror(); else if (txt === "1" && es.onopen) es.onopen(); return; }
+      if (t === P + "/state") { try { pushState(JSON.parse(txt)); } catch (x) {} }
+    });
+  }
+
+  // az ESPHome SSE helyett
+  window.EventSource = function () { es = this; this.l = {}; setTimeout(connect, 0); };
+  window.EventSource.prototype.addEventListener = function (t, f) { this.l[t] = f; };
+
+  // a POST /climate/.../set?... hívások MQTT parancsokká
+  window.fetch = function (u) {
+    var m = String(u).match(/^\/climate\/[^\/]+\/set\?(.*)$/);
+    if (m && client && cfg) {
+      var q = new URLSearchParams(m[1]), P = cfg.prefix || "midea-nest-termosztat";
+      if (q.has("mode")) client.publish(P + "/cmd/mode", q.get("mode").toLowerCase());
+      if (q.has("target_temperature")) client.publish(P + "/cmd/target", String(q.get("target_temperature")));
+      if (q.has("fan_mode")) client.publish(P + "/cmd/fan", q.get("fan_mode").toLowerCase());
+    }
+    return Promise.resolve({ ok: true, status: 200 });
+  };
+
+  // beállítások újranyitása
+  // (a termosztat.js a body tartalmát újraírja, ezért a láblécet később tesszük be)
+  window.addEventListener("DOMContentLoaded", function () {
+    setTimeout(function () {
+      var a = document.createElement("div");
+      a.style.cssText = "text-align:center;padding:14px;font:13px system-ui,sans-serif;opacity:.6;cursor:pointer";
+      a.textContent = "MQTT beállítások"; a.onclick = function () { form(""); };
+      document.body.appendChild(a);
+    }, 100);
+  });
+})();
+
+</script>
+<script>
+/* Midea Nest termosztát – saját webes felület (ESPHome web_server js_include).
+   Az eszköz /events (SSE) folyamára csatlakozik, a vezérlés az ESPHome REST API-n megy.
+   A szerviz PIN kódot lent a SERVICE_PIN állandóval lehet átírni. */
+(function () {
+  "use strict";
+  var SERVICE_PIN = "1234";   // szerviz menü kódja (csak kényelmi zár, nem valódi biztonság)
+  var TMIN = 17, TMAX = 30, TSTEP = 1;
+
+  var CSS = [
+    ":root{--bg:#f3f1ea;--card:#faf9f5;--card2:#ebe8df;--line:#d3cec3;--fg:#2a2a30;--mut:#6c6c75;--acc:#d9733a;--bad:#c94545;--ok:#2a9d73;--rim:#c9c4b8;--sh:0 6px 18px rgba(80,70,50,.12);--onsel:#fff;--track:#d9d5cb;--press:#ddd9cf;color-scheme:light}",
+    "@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#121214;--card:#1c1c20;--card2:#26262c;--line:#3a3a42;--fg:#f4f4f6;--mut:#9a9aa5;--acc:#ff9a4d;--bad:#ff6b6b;--ok:#3ecf9a;--rim:#d7d7de;--sh:none;--onsel:#1a1208;--track:#3a3a42;--press:#34343c;color-scheme:dark}}",
+    ":root[data-theme=dark]{--bg:#121214;--card:#1c1c20;--card2:#26262c;--line:#3a3a42;--fg:#f4f4f6;--mut:#9a9aa5;--acc:#ff9a4d;--bad:#ff6b6b;--ok:#3ecf9a;--rim:#d7d7de;--sh:none;--onsel:#1a1208;--track:#3a3a42;--press:#34343c;color-scheme:dark}",
+    "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}",
+    "html,body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.35 Roboto,system-ui,-apple-system,'Segoe UI',sans-serif}",
+    "body{padding:16px;padding-top:max(16px,env(safe-area-inset-top));padding-bottom:max(24px,env(safe-area-inset-bottom))}",
+    "main{max-width:480px;margin:0 auto;display:flex;flex-direction:column;gap:14px}",
+    ".card{background:var(--card);border-radius:16px;padding:16px;box-shadow:var(--sh)}",
+    ".ttl{font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);margin:0 0 12px;font-weight:500}",
+    ".live{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;align-items:end;margin-top:14px}",
+    ".big{font-size:42px;font-weight:700;line-height:1;white-space:nowrap}",
+    ".big small{font-size:20px;font-weight:600;margin-left:3px}",
+    ".cap{font-size:13px;color:var(--mut);margin-top:6px}",
+    ".pill{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;font-weight:700;font-size:13px;color:var(--onsel);background:var(--track);white-space:nowrap}",
+    ".pill svg{width:16px;height:16px}",
+    ".pill.on svg{animation:pl 1.4s ease-in-out infinite}",
+    "@keyframes pl{50%{opacity:.5;transform:scale(.85)}}",
+    "@media (prefers-reduced-motion:reduce){.pill.on svg{animation:none}}",
+    ".ib{background:none;border:0;color:var(--mut);padding:4px;cursor:pointer;display:inline-flex}.ib svg{width:22px;height:22px}",
+    ".dial{position:relative;width:100%;max-width:150px;aspect-ratio:1;margin:0 auto}.dial svg{position:absolute;inset:0;width:100%;height:100%}",
+    ".dial .tgt{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}",
+    ".ctl{display:grid;grid-template-columns:84px 1fr 84px;align-items:center;gap:8px}",
+    ".rnd{width:84px;height:84px;border-radius:50%;border:2px solid var(--rim);background:var(--card2);color:var(--fg);font:inherit;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;cursor:pointer}",
+    ".rnd b{font-size:36px;line-height:1;font-weight:500}.rnd span{font-size:13px;color:var(--mut)}",
+    ".rnd:active{background:var(--press)}",
+    ".tgt{text-align:center}.tgt .big{font-size:28px}",
+    ".modes{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:16px}",
+    ".mb{border:1px solid var(--line);background:var(--card2);color:var(--fg);border-radius:14px;padding:10px 4px;font:inherit;font-size:13px;display:flex;flex-direction:column;align-items:center;gap:6px;cursor:pointer;min-height:64px}",
+    ".mb svg{width:22px;height:22px}",
+    ".seg{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px}",
+    ".sb{border:1px solid var(--line);background:var(--card2);color:var(--fg);border-radius:12px;padding:10px 2px;font:inherit;font-size:13px;cursor:pointer;min-height:44px}",
+    ".sb.sel{background:var(--fg);color:var(--bg);border-color:transparent}",
+    ".sl2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut,var(--fg));opacity:.7;margin-top:14px}",
+    ".mb.sel{color:var(--onsel);border-color:transparent}",
+    ".wide{width:100%;border:1px solid var(--line);background:var(--card2);color:var(--fg);border-radius:14px;padding:14px;font:inherit;font-weight:600;cursor:pointer}",
+    ".row{display:flex;justify-content:space-between;align-items:center;gap:12px}",
+    ".tog{position:relative;width:50px;height:28px;border-radius:14px;background:var(--track);border:0;cursor:pointer;flex:none}",
+    ".tog::after{content:'';position:absolute;left:3px;top:3px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0004;transition:left .15s}",
+    ".tog.on{background:var(--acc)}.tog.on::after{left:25px}",
+    ".sl{margin-top:16px}.sl .row{font-size:15px}.sl .rng{color:var(--mut);font-size:13px}",
+    "input[type=range]{width:100%;margin:10px 0 0;accent-color:var(--acc);height:28px}",
+    ".msg{font-size:13px;color:var(--mut);margin-top:8px;min-height:18px}",
+    ".gap{display:flex;flex-direction:column;gap:10px}",
+    ".ov{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;padding:16px;z-index:20}",
+    ".dlg{background:#3a3a40;border-radius:16px;padding:18px;width:100%;max-width:320px;text-align:center}",
+    ".dlg h3{margin:0 0 10px;font-size:18px}.dlg p{font-size:13px;color:#c9c9d1;margin:12px 0 0}",
+    ".dots{display:flex;gap:12px;justify-content:center;margin:6px 0 14px;height:14px}",
+    ".dots i{width:14px;height:14px;border-radius:50%;border:2px solid #aaa}.dots i.f{background:#fff;border-color:#fff}",
+    ".pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}",
+    ".pad button{background:#5a5a62;color:#fff;border:0;border-radius:8px;font:inherit;font-size:22px;padding:14px 0;cursor:pointer}",
+    ".pad button:active{background:#76767f}.pad .z{grid-column:2}",
+    ".err{color:var(--bad)!important}",
+    "details.lg{margin-top:16px;border:1px solid var(--line);border-radius:14px;padding:0 12px}",
+    "details.lg summary{padding:12px 0;font-weight:600;cursor:pointer}",
+    ".lgc{display:flex;gap:8px;margin-bottom:8px}.lgc select,.lgc button{flex:1;background:var(--card2);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:8px;font:inherit;font-size:13px}",
+    ".lgp{background:#0e0e10;color:#cfd2d8;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;border-radius:10px;padding:10px;height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px}",
+    ".lgp .E{color:#ff7b7b}.lgp .W{color:#f0b81f}.lgp .D,.lgp .V{color:#7d8089}.lgp .t{color:#6b7480}",
+    ".off{position:fixed;left:0;right:0;top:0;background:#7a2b2b;color:#fff;text-align:center;font-size:13px;padding:6px;z-index:30}"
+  ].join("\n");
+
+  var ICON = {
+    flame: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.6 3.6 5.2 5.6 5.2 10.6A5.2 5.2 0 0 1 12 18a5.2 5.2 0 0 1-5.2-5.4c0-2 .9-3.3 2-4.2.1 1.7.8 2.7 1.8 3 .2-3.4-.4-6.2 1.4-9.4z"/><path fill="#0006" d="M12 21.6a3 3 0 0 1-3-3c0-1.3.9-2.2 1.7-2.8.3.9.8 1.5 1.3 1.6.5-1 .9-1.7.8-2.8 1.4 1 2.2 2.2 2.2 4a3 3 0 0 1-3 3z" transform="translate(0 -1.2)"/></svg>',
+    snow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v20M3.3 7l17.4 10M3.3 17L20.7 7M9 3.8l3 2.4 3-2.4M9 20.2l3-2.4 3 2.4"/></svg>',
+    wind: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 8h10a3 3 0 1 0-3-3M3 12h15a3 3 0 1 1-3 3M3 16h7a2.5 2.5 0 1 1-2.5 2.5"/></svg>',
+    dot: '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="5"/></svg>',
+    sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+    moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>',
+    wifi: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.7 16a5 5 0 0 1 6.6 0"/><circle cx="12" cy="19.4" r="1" fill="currentColor"/></svg>',
+    ring: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="8"/></svg>'
+  };
+  var FANS = [{ k: "auto", t: "Auto" }, { k: "low", t: "Alacsony" }, { k: "medium", t: "Közepes" }, { k: "high", t: "Magas" }];
+  var MODES = [
+    { k: "off", t: "Kikapcsolva", i: "dot", c: "#c9c9d1" },
+    { k: "heat", t: "Fűtés", i: "flame", c: "#ff9a4d" },
+    { k: "cool", t: "Hűtés", i: "snow", c: "#5aaeff" },
+    { k: "dry", t: "Párátlanítás", i: "wind", c: "#3ecf9a" }
+  ];
+
+  var S = { log: [], logMin: 0, ent: {}, mode: "off", target: 22, cur: null, hum: null, active: true, hyst: 1, unlocked: false };
+  var $ = function (id) { return document.getElementById(id); };
+
+  function post(d, action, params) {
+    if (!d) return Promise.resolve();
+    var dom = String(d.id).split(/[-\/]/)[0], obj = encodeURIComponent(d.name || String(d.id).split(/[-\/]/).slice(1).join("-"));
+    var qs = params ? "?" + Object.keys(params).map(function (k) { return k + "=" + encodeURIComponent(params[k]); }).join("&") : "";
+    return fetch("/" + dom + "/" + obj + "/" + action + qs, { method: "POST" });
+  }
+  function fmt1(v) { return (v === null || isNaN(v)) ? "---" : Number(v).toFixed(1); }
+
+  function build() {
+    var m = document.createElement("meta"); m.name = "viewport"; m.content = "width=device-width,initial-scale=1,viewport-fit=cover"; document.head.appendChild(m);
+    var st = document.createElement("style"); st.textContent = CSS; document.head.appendChild(st);
+    document.title = "Midea Nest Termosztát";
+    document.body.innerHTML =
+      '<div id="off" class="off" hidden>Nincs kapcsolat az eszközzel</div><main>' +
+      '<section class="card"><div class="row"><h2 class="ttl" style="margin:0">Midea Nest termosztát</h2><div class="pill" id="st"><span id="stI"></span><span id="stT">KI</span></div></div><div class="live">' +
+      '<div><div class="big" id="vT">---<small>°C</small></div><div class="cap">Aktív szobahőmérséklet</div></div>' +
+      '<div><div class="big" id="vH">--<small>%</small></div><div class="cap">Aktív páratartalom</div></div></div><div class="cap" id="fb" style="margin-top:12px"></div></section>' +
+      '<section class="card"><div class="row" style="margin-bottom:10px"><h2 class="ttl" style="margin:0">Vezérlés</h2><div class="row" style="gap:2px"><button class="ib" id="th" aria-label="Téma váltása"></button><span class="ib" id="wf" aria-label="Kapcsolat">' + ICON.wifi + '</span></div></div><div class="ctl">' +
+      '<button class="rnd" id="bm"><b>−</b><span>1°C</span></button>' +
+      '<div class="dial"><svg id="dl" viewBox="0 0 140 140"></svg><div class="tgt"><div class="big" id="vG">22.0<small>°C</small></div><div class="cap">Cél</div></div></div>' +
+      '<button class="rnd" id="bp"><b>+</b><span>1°C</span></button></div>' +
+      '<div class="modes" id="modes"></div></section>' +
+      '<section class="card" id="fan"><h2 class="ttl" style="margin:0">Ventilátor</h2>' +
+      '<div class="sl2">Ventilátor fordulatszám</div><div class="seg" id="fanb"></div>' +
+      '</section>' +
+      '<section class="card" id="svc"></section></main><div id="ov"></div>';
+    var mh = "";
+    MODES.forEach(function (x) { mh += '<button class="mb" data-m="' + x.k + '">' + ICON[x.i] + "<span>" + x.t + "</span></button>"; });
+    $("modes").innerHTML = mh;
+    $("modes").addEventListener("click", function (e) {
+      var b = e.target.closest("button"); if (!b) return;
+      S.mode = b.dataset.m; render(); post(S.ent.climate, "set", { mode: S.mode });
+    });
+    function seg(id, list, key, field) {
+      $(id).innerHTML = list.map(function (x) { return '<button class="sb" data-v="' + x.k + '">' + x.t + "</button>"; }).join("");
+      $(id).addEventListener("click", function (e) {
+        var b = e.target.closest("button"); if (!b) return;
+        S[key] = b.dataset.v.toUpperCase(); render();
+        var q = {}; q[field] = b.dataset.v; post(S.ent.climate, "set", q);
+      });
+    }
+    seg("fanb", FANS, "fan", "fan_mode");
+    var tmr;
+    function step(d) {
+      S.target = Math.min(TMAX, Math.max(TMIN, Math.round((S.target + d) / TSTEP) * TSTEP)); render();
+      S.tPend = true; clearTimeout(tmr);
+      tmr = setTimeout(function () {
+        post(S.ent.climate, "set", { target_temperature: S.target });
+        setTimeout(function () { S.tPend = false; }, 1500);   // addig nem írjuk felül a helyi értéket
+      }, 500);
+    }
+    $("bm").onclick = function () { step(-TSTEP); };
+    $("bp").onclick = function () { step(TSTEP); };
+    try { var th = localStorage.getItem("th"); if (th) document.documentElement.setAttribute("data-theme", th); } catch (x) {}
+    theme();
+    $("th").onclick = function () {
+      var n = theme() === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", n);
+      try { localStorage.setItem("th", n); } catch (x) {}
+      theme();
+    };
+    renderService();
+  }
+
+  function calcActive() {
+    var c = S.cur, t = S.target, HYST = S.hyst;   // a hiszterézis az eszközön állítható (Szerviz), ugyanaz, mint a kijelzőn
+    if (S.mode === "off") return false;
+    if (S.mode === "dry" || c === null || isNaN(c)) return true;
+    if (S.mode === "heat") { if (c >= t) return false; if (c <= t - HYST) return true; }
+    else if (S.mode === "cool") { if (c <= t) return false; if (c >= t + HYST) return true; }
+    return S.active;
+  }
+
+  function ang(t) { return 135 + 270 * (Math.min(TMAX, Math.max(TMIN, t)) - TMIN) / (TMAX - TMIN); }
+  function pt(a) { var r = a * Math.PI / 180; return [70 + 60 * Math.cos(r), 70 + 60 * Math.sin(r)]; }
+  function arc(a0, a1) { var p = pt(a0), q = pt(a1); return "M" + p[0].toFixed(1) + " " + p[1].toFixed(1) + " A60 60 0 " + (a1 - a0 > 180 ? 1 : 0) + " 1 " + q[0].toFixed(1) + " " + q[1].toFixed(1); }
+  function dial() {
+    var h = '<path d="' + arc(135, 405) + '" fill="none" stroke="var(--track)" stroke-width="7" stroke-linecap="round"/>';
+    var ct = null;
+    if (S.cur !== null && !isNaN(S.cur)) { var ca = ang(S.cur); h += '<path d="' + arc(135, Math.max(136, ca)) + '" fill="none" stroke="#f0b81f" stroke-width="7" stroke-linecap="round"/>'; ct = pt(ca); }
+    var tt = pt(ang(S.target));
+    h += '<circle cx="' + tt[0].toFixed(1) + '" cy="' + tt[1].toFixed(1) + '" r="7" fill="#fff" stroke="var(--rim)" stroke-width="2"/>';
+    if (ct) h += '<circle cx="' + ct[0].toFixed(1) + '" cy="' + ct[1].toFixed(1) + '" r="4.5" fill="#f0b81f" stroke="#fff" stroke-width="1.5"/>';
+    $("dl").innerHTML = h;
+  }
+  function theme() {
+    var cur = document.documentElement.getAttribute("data-theme") || (window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    $("th").innerHTML = cur === "dark" ? ICON.sun : ICON.moon;
+    return cur;
+  }
+
+  function render() {
+    S.active = calcActive();
+    $("vT").innerHTML = fmt1(S.cur) + "<small>°C</small>";
+    $("vH").innerHTML = (S.hum === null || isNaN(S.hum) ? "--" : Math.round(S.hum)) + "<small>%</small>";
+    $("vG").innerHTML = fmt1(S.target) + "<small>°C</small>";
+    var mo = MODES.filter(function (x) { return x.k === S.mode; })[0] || MODES[0];
+    var on = S.mode !== "off" && S.active;
+    var names = { off: "KI", heat: "FŰTÉS", cool: "HŰTÉS", dry: "PÁRÁTLANÍTÁS" };
+    $("stT").textContent = S.mode === "off" ? "KI" : (on ? names[S.mode] : names[S.mode] + " · CÉL ELÉRVE");
+    $("stI").innerHTML = ICON[mo.i];
+    var st = $("st"); st.className = "pill" + (on ? " on" : "");
+    st.style.background = S.mode === "off" ? "" : mo.c; st.style.color = S.mode === "off" ? "var(--fg)" : "";
+    st.style.opacity = (S.mode !== "off" && !on) ? ".6" : "1";
+    dial();
+    $("fb").textContent = S.fb ? "Hatás-visszajelzés: " + S.fb : "";
+    [].forEach.call(document.querySelectorAll(".sb"), function (b) {
+      b.className = "sb" + (String(S.fan || "").toUpperCase() === b.dataset.v.toUpperCase() ? " sel" : "");
+    });
+    [].forEach.call(document.querySelectorAll(".mb"), function (b) {
+      var x = MODES.filter(function (q) { return q.k === b.dataset.m; })[0];
+      var sel = b.dataset.m === S.mode;
+      b.className = "mb" + (sel ? " sel" : ""); b.style.background = sel ? x.c : "";
+    });
+    renderService(true);
+  }
+
+  function renderService(soft) {
+    var el = $("svc");
+    if (!el) return;
+    if (!S.unlocked) {
+      if (soft) return;
+      el.innerHTML = '<button class="wide" id="unl">Szerviz Mód Beállítások…</button>';
+      $("unl").onclick = pin; return;
+    }
+    if (soft && $("hy")) {   // csak az értéket frissítjük, hogy a csúszka ne ugráljon húzás közben
+      if (document.activeElement !== $("hy")) { $("hy").value = S.hyst; $("hyv").textContent = Math.round(S.hyst) + " °C"; }
+      return;
+    }
+    var Hy = S.ent.hyst || {};
+    el.innerHTML = '<h2 class="ttl" style="margin:0">Szerviz</h2>' +
+      '<div class="sl"><div class="row"><span>Hiszterézis</span><span id="hyv">' + Math.round(S.hyst) + ' °C</span></div>' +
+      '<input type="range" id="hy" min="' + (Hy.min_value !== undefined ? Hy.min_value : 0) + '" max="' + (Hy.max_value || 3) + '" step="' + (Hy.step || 1) + '" value="' + S.hyst + '">' +
+      '<div class="cap">Ennyivel a cél alá (fűtés) vagy fölé (hűtés) kell kerülni, hogy a jelzés újra „aktív” legyen. Az eszköz megjegyzi.</div></div>' +
+      '<details class="lg" id="lgd"><summary>Napló (rendszeresemények)</summary>' +
+      '<div class="lgc"><select id="lgl" aria-label="Szűrés"><option value="0">Minden</option><option value="2">Figyelmeztetés és hiba</option></select><button id="lgx">Törlés</button></div>' +
+      '<pre class="lgp" id="lgp"></pre></details>' +
+      '<div class="gap" style="margin-top:16px"><button class="wide" id="ota">OTA frissítés fájl választása</button>' +
+      '<input type="file" id="otaf" accept=".bin" hidden><div class="msg" id="otam"></div>' +
+      '<button class="wide" id="lock">Zárolás</button></div>';
+    $("hy").oninput = function () { $("hyv").textContent = Math.round(this.value) + " °C"; };
+    $("hy").onchange = function () { S.hyst = Number(this.value); post(S.ent.hyst, "set", { value: this.value }); render(); };
+    $("lgl").value = String(S.logMin);
+    $("lgl").onchange = function () { S.logMin = +this.value; logDraw(); };
+    $("lgx").onclick = function () { S.log = []; logDraw(); };
+    $("lgd").ontoggle = logDraw;
+    logDraw();
+    $("ota").onclick = function () { $("otaf").click(); };
+    $("otaf").onchange = function () {
+      var f = this.files[0]; if (!f) return;
+      var fd = new FormData(); fd.append("update", f, f.name);
+      $("otam").textContent = "Feltöltés…";
+      fetch("/update", { method: "POST", body: fd }).then(function (r) {
+        $("otam").textContent = r.ok ? "Kész, az eszköz újraindul." : "Hiba a feltöltésnél (" + r.status + ").";
+      }).catch(function () { $("otam").textContent = "Az eszköz újraindul vagy a feltöltés megszakadt."; });
+    };
+    $("lock").onclick = function () { S.unlocked = false; renderService(); };
+  }
+
+  // ---- Napló (ESPHome SSE "log" események) ----
+  var LV = { E: 3, W: 2, I: 1, C: 1, D: 0, V: 0 };
+  function logLine(raw) {
+    var t = String(raw).replace(/\x1b\[[0-9;]*m/g, "");       // ANSI színkódok eltávolítása
+    var m = t.match(/^\[([EWICDV])\]/), lv = m ? m[1] : "I";
+    var d = new Date(), z = function (n) { return (n < 10 ? "0" : "") + n; };
+    return { lv: lv, ts: z(d.getHours()) + ":" + z(d.getMinutes()) + ":" + z(d.getSeconds()), tx: t };
+  }
+  function logHtml(l) {
+    var e = l.tx.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    return '<div class="' + l.lv + '"><span class="t">' + l.ts + "</span> " + e + "</div>";
+  }
+  function logDraw() {
+    var box = $("lgp"); if (!box) return;
+    var h = ""; S.log.forEach(function (l) { if ((LV[l.lv] || 0) >= S.logMin) h += logHtml(l); });
+    box.innerHTML = h; box.scrollTop = box.scrollHeight;
+  }
+  function logAdd(raw) {
+    var l = logLine(raw); S.log.push(l); if (S.log.length > 300) S.log.shift();
+    var box = $("lgp");
+    if (box && (LV[l.lv] || 0) >= S.logMin) {
+      var atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+      box.insertAdjacentHTML("beforeend", logHtml(l));
+      if (atEnd) box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  function pin() {
+    var buf = "", ov = $("ov");
+    function draw(err) {
+      var d = ""; for (var i = 0; i < 4; i++) d += '<i class="' + (i < buf.length ? "f" : "") + '"></i>';
+      var k = ""; "123456789".split("").forEach(function (n) { k += '<button data-k="' + n + '">' + n + "</button>"; });
+      k += '<button class="z" data-k="0">0</button><button data-k="x" aria-label="Törlés">⌫</button>';
+      ov.innerHTML = '<div class="ov" id="ovb"><div class="dlg"><h3>Szerviz Mód Hozzáférés</h3><div class="dots">' + d + '</div><div class="pad">' + k + '</div>' +
+        '<p class="' + (err ? "err" : "") + '">' + (err ? "Hibás kód, próbáld újra." : "Kérjük, adja meg a hozzáférési kódot a szerviz menü megnyitásához") + "</p></div></div>";
+      ov.querySelector(".pad").onclick = function (e) {
+        var b = e.target.closest("button"); if (!b) return;
+        var v = b.dataset.k; if (v === "x") buf = buf.slice(0, -1); else if (buf.length < 4) buf += v;
+        if (buf.length === 4) {
+          if (buf === SERVICE_PIN) { ov.innerHTML = ""; S.unlocked = true; renderService(); return; }
+          buf = ""; draw(true); return;
+        }
+        draw(false);
+      };
+      $("ovb").onclick = function (e) { if (e.target === this) ov.innerHTML = ""; };
+    }
+    draw(false);
+  }
+
+  var BYID = {};
+  function onState(d) {
+    // Az ESPHome az első (teljes) eseményben küldi a nevet és a beállításokat, a későbbi frissítések csak
+    // az azonosítót és a változott értékeket tartalmazzák: a mezőket összefésüljük az azonosító szerint.
+    var key = String(d.id || ""), prev = BYID[key] || {};
+    Object.keys(d).forEach(function (k) { prev[k] = d[k]; });
+    d = BYID[key] = prev;
+    var id = d.id || "", dom = String(id).split(/[-\/]/)[0], n = (d.name || "").toLowerCase();
+    if (dom === "climate") {
+      S.ent.climate = d;
+      if (d.fan_mode !== undefined) S.fan = d.fan_mode;
+      var m = String(d.mode || d.state || "off").toLowerCase();
+      if (["off", "heat", "cool", "dry"].indexOf(m) >= 0) S.mode = m;
+      if (!S.tPend && d.target_temperature !== undefined && d.target_temperature !== null) S.target = Number(d.target_temperature);
+    } else if (dom === "sensor") {
+      var v = d.value === undefined ? parseFloat(d.state) : (d.value === null ? NaN : Number(d.value));
+      var akt = n.indexOf("aktív") >= 0;
+      if (n.indexOf("hőm") >= 0 && (akt || !S.curAkt)) { S.ent.cur = d; S.cur = v; if (akt) S.curAkt = true; }
+      else if (n.indexOf("pára") >= 0 && (akt || !S.humAkt)) { S.ent.hum = d; S.hum = v; if (akt) S.humAkt = true; }
+    } else if (dom === "text_sensor" && n.indexOf("hatás") >= 0) {
+      S.fb = d.state || d.value || "";   // hatás-visszajelzés (csak tájékoztató)
+    } else if (dom === "number" && n.indexOf("hiszter") >= 0) {
+      var hv = d.value === undefined ? parseFloat(d.state) : (d.value === null ? NaN : Number(d.value));
+      S.ent.hyst = d; if (!isNaN(hv)) S.hyst = hv;
+    }
+    render();
+  }
+
+  function connect() {
+    var es = new EventSource("/events");
+    es.addEventListener("state", function (e) { try { onState(JSON.parse(e.data)); } catch (x) {} });
+    es.addEventListener("log", function (e) { logAdd(e.data); });
+    es.onopen = function () { $("off").hidden = true; $("wf").style.color = "var(--ok)"; };
+    es.onerror = function () { $("off").hidden = false; $("wf").style.color = "var(--bad)"; };
+  }
+
+  function start() {
+    build();
+    if (window.TAVOLI) { var sv = $("svc"); if (sv && sv.parentNode) sv.parentNode.removeChild(sv); }   // távoli oldalon nincs szerviz kártya
+    render(); connect();
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start); else start();
+})();
+
+</script>
+</body></html>
