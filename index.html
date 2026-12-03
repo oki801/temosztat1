@@ -14,6 +14,19 @@
 (function () {
   var KEY = "tavoli_cfg", cfg = null, es = null, client = null;
   try { cfg = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (x) {}
+  // Megosztási link: <oldal>#c=<kódolt beállítás> -> elmentjük a böngészőbe, a címsorból pedig töröljük
+  try {
+    var mh = location.hash.match(/^#c=(.+)$/);
+    if (mh) {
+      var o = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(mh[1])))));
+      if (o && o.url) { cfg = o; localStorage.setItem(KEY, JSON.stringify(o)); }
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  } catch (x) {}
+  function shareLink() {
+    var c = btoa(unescape(encodeURIComponent(JSON.stringify(cfg))));
+    return location.origin + location.pathname + "#c=" + encodeURIComponent(c);
+  }
 
   function ev(d) { if (es && es.l.state) es.l.state({ data: JSON.stringify(d) }); }
   function pushState(s) {
@@ -22,6 +35,15 @@
     ev({ id: "sensor/Aktív szobahőmérséklet", name: "Aktív szobahőmérséklet", value: s.cur });
     ev({ id: "sensor/Aktív páratartalom", name: "Aktív páratartalom", value: s.hum });
     if (s.hy !== undefined && s.hy !== null) ev({ id: "number/Hiszterézis", name: "Hiszterézis", value: s.hy });
+    if (s.akku !== undefined) ev({ id: "sensor/Akku töltöttség", name: "Akku töltöttség", value: s.akku });
+    if (s.ido !== undefined) ev({ id: "text_sensor/Eszköz ideje", name: "Eszköz ideje", value: s.ido });
+    if (s.nap !== undefined) {
+      ev({ id: "text/Naptár program", name: "Naptár program", value: s.nap });
+      if (s.kiv !== undefined) ev({ id: "text/Naptár kivételek", name: "Naptár kivételek", value: s.kiv });
+      if (s.tavho !== undefined) ev({ id: "number/Naptár távollét hőfok", name: "Naptár távollét hőfok", value: s.tavho });
+      ev({ id: "switch/Naptár", name: "Naptár", value: !!s.napon });
+      ev({ id: "switch/Naptár szakasz végén KI", name: "Naptár szakasz végén KI", value: !!s.nv });
+    }
     ev({ id: "text_sensor/Hatás-visszajelzés", name: "Hatás-visszajelzés", value: s.fb || "" });
   }
 
@@ -78,6 +100,20 @@
       if (q.has("target_temperature")) client.publish(P + "/cmd/target", String(q.get("target_temperature")));
       if (q.has("fan_mode")) client.publish(P + "/cmd/fan", q.get("fan_mode").toLowerCase());
     }
+    var mt = String(u).match(/^\/text\/[^\/]+\/set\?(.*)$/);
+    if (mt && client && cfg) {
+      var tn = decodeURIComponent(String(u).split("/")[2]);
+      client.publish((cfg.prefix || "midea-nest-termosztat") + (tn === "Naptár kivételek" ? "/cmd/naptarkiv" : "/cmd/naptar"), new URLSearchParams(mt[1]).get("value") || "");
+    }
+    var mn = String(u).match(/^\/number\/([^\/]+)\/set\?(.*)$/);
+    if (mn && client && cfg && decodeURIComponent(mn[1]) === "Naptár távollét hőfok")
+      client.publish((cfg.prefix || "midea-nest-termosztat") + "/cmd/naptartavho", String(new URLSearchParams(mn[2]).get("value")));
+    var ms = String(u).match(/^\/switch\/([^\/]+)\/(turn_on|turn_off)$/);
+    if (ms && client && cfg) {
+      var nm = decodeURIComponent(ms[1]), v = ms[2] === "turn_on" ? "1" : "0", Pp = cfg.prefix || "midea-nest-termosztat";
+      if (nm === "Naptár") client.publish(Pp + "/cmd/naptaron", v);
+      else if (nm === "Naptár szakasz végén KI") client.publish(Pp + "/cmd/naptarvegen", v);
+    }
     return Promise.resolve({ ok: true, status: 200 });
   };
 
@@ -89,6 +125,16 @@
       a.style.cssText = "text-align:center;padding:14px;font:13px system-ui,sans-serif;opacity:.6;cursor:pointer";
       a.textContent = "MQTT beállítások"; a.onclick = function () { form(""); };
       document.body.appendChild(a);
+      if (cfg && cfg.url) {
+        var l = document.createElement("div");
+        l.style.cssText = a.style.cssText;
+        l.textContent = "Megosztási link másolása (a jelszót is tartalmazza!)";
+        l.onclick = function () {
+          var u = shareLink();
+          (navigator.clipboard ? navigator.clipboard.writeText(u) : Promise.reject()).then(function () { l.textContent = "Link a vágólapon"; }, function () { window.prompt("Másold ki a linket:", u); });
+        };
+        document.body.appendChild(l);
+      }
     }, 100);
   });
 })();
@@ -161,6 +207,17 @@
     ".lgc{display:flex;gap:8px;margin-bottom:8px}.lgc select,.lgc button{flex:1;background:var(--card2);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:8px;font:inherit;font-size:13px}",
     ".lgp{background:#0e0e10;color:#cfd2d8;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;border-radius:10px;padding:10px;height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:0 0 12px}",
     ".lgp .E{color:#ff7b7b}.lgp .W{color:#f0b81f}.lgp .D,.lgp .V{color:#7d8089}.lgp .t{color:#6b7480}",
+    ".ns{border:1px solid var(--line);border-radius:14px;padding:10px;margin-top:10px}",
+    ".dys{display:grid;grid-template-columns:repeat(8,1fr);gap:4px}",
+    "#gtabs button.today{border:2px solid var(--acc);color:var(--acc);font-weight:700}#gtabs button.today.sel{background:var(--acc);color:var(--onsel)}",
+    ".ck{flex-direction:row!important;align-items:center;gap:8px!important;font-size:13px!important;color:var(--fg)!important}.ck input{width:auto!important}",
+    ".dys button{border:1px solid var(--line);background:var(--card2);color:var(--fg);border-radius:10px;padding:9px 0;font:inherit;font-size:13px;cursor:pointer}",
+    ".dys button.sel{background:var(--fg);color:var(--bg);border-color:transparent}",
+    ".nf{display:grid;gap:8px;margin-top:8px}.nf2{grid-template-columns:1fr 1fr}.nf3{grid-template-columns:1fr 1fr 1fr}",
+    ".nf label{font-size:12px;color:var(--mut);display:flex;flex-direction:column;gap:3px;min-width:0}",
+    ".nf input,.nf select{background:var(--card2);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:8px;font:inherit;font-size:14px;width:100%;min-width:0}",
+    ".nx{display:flex;gap:6px;margin-top:8px}.nx button{flex:1;border:1px solid var(--line);background:var(--card2);color:var(--fg);border-radius:10px;padding:8px 2px;font:inherit;font-size:12px;cursor:pointer}",
+    ".nx button.del{flex:none;padding:8px 14px;color:var(--bad)}",
     ".off{position:fixed;left:0;right:0;top:0;background:#7a2b2b;color:#fff;text-align:center;font-size:13px;padding:6px;z-index:30}"
   ].join("\n");
 
@@ -182,7 +239,7 @@
     { k: "dry", t: "Párátlanítás", i: "wind", c: "#3ecf9a" }
   ];
 
-  var S = { log: [], logMin: 0, ent: {}, mode: "off", target: 22, cur: null, hum: null, active: true, hyst: 1, unlocked: false };
+  var S = { log: [], logMin: 0, ent: {}, mode: "off", target: 22, cur: null, hum: null, active: true, hyst: 1, kor: 0, ido: "", akku: null, hatt: 30, unlocked: false, nap: "", napOn: false, napEnd: true, slots: [], napDirty: false, kiv: "", kivList: [], kivDirty: false, tavho: 12, gDay: null };
   var $ = function (id) { return document.getElementById(id); };
 
   function post(d, action, params) {
@@ -201,7 +258,7 @@
       '<div id="off" class="off" hidden>Nincs kapcsolat az eszközzel</div><main>' +
       '<section class="card"><div class="row"><h2 class="ttl" style="margin:0">Midea Nest termosztát</h2><div class="pill" id="st"><span id="stI"></span><span id="stT">KI</span></div></div><div class="live">' +
       '<div><div class="big" id="vT">---<small>°C</small></div><div class="cap">Aktív szobahőmérséklet</div></div>' +
-      '<div><div class="big" id="vH">--<small>%</small></div><div class="cap">Aktív páratartalom</div></div></div><div class="cap" id="fb" style="margin-top:12px"></div></section>' +
+      '<div><div class="big" id="vH">--<small>%</small></div><div class="cap">Aktív páratartalom</div></div></div><div class="cap" id="fb" style="margin-top:12px"></div><div class="cap" id="tm" style="margin-top:4px"></div></section>' +
       '<section class="card"><div class="row" style="margin-bottom:10px"><h2 class="ttl" style="margin:0">Vezérlés</h2><div class="row" style="gap:2px"><button class="ib" id="th" aria-label="Téma váltása"></button><span class="ib" id="wf" aria-label="Kapcsolat">' + ICON.wifi + '</span></div></div><div class="ctl">' +
       '<button class="rnd" id="bm"><b>−</b><span>1°C</span></button>' +
       '<div class="dial"><svg id="dl" viewBox="0 0 140 140"></svg><div class="tgt"><div class="big" id="vG">22.0<small>°C</small></div><div class="cap">Cél</div></div></div>' +
@@ -210,6 +267,7 @@
       '<section class="card" id="fan"><h2 class="ttl" style="margin:0">Ventilátor</h2>' +
       '<div class="sl2">Ventilátor fordulatszám</div><div class="seg" id="fanb"></div>' +
       '</section>' +
+      '<section class="card" id="nap"></section>' +
       '<section class="card" id="svc"></section></main><div id="ov"></div>';
     var mh = "";
     MODES.forEach(function (x) { mh += '<button class="mb" data-m="' + x.k + '">' + ICON[x.i] + "<span>" + x.t + "</span></button>"; });
@@ -299,9 +357,238 @@
       var sel = b.dataset.m === S.mode;
       b.className = "mb" + (sel ? " sel" : ""); b.style.background = sel ? x.c : "";
     });
+    showTime();
+    var ntg = $("ntg"); if (ntg) ntg.className = "tog" + (S.napOn ? " on" : "");
+    var nen = $("nend"); if (nen) nen.className = "tog" + (S.napEnd ? " on" : "");
+    if (!S.napDirty && !S.kivDirty && (S.nap !== S.napShown || S.kiv !== S.kivShown || S.tavho !== S.tavhoShown)) {
+      S.napShown = S.nap; S.kivShown = S.kiv; S.tavhoShown = S.tavho; S.slots = napParse(S.nap); S.kivList = kivParse(S.kiv); renderNap();
+    }
     renderService(true);
   }
 
+  // ---- Heti naptár (az eszköz "Naptár program" szövege: napok,kezdés,vég,mód,hőfok,vent;...; lásd naptar.h) ----
+  var DN = ["H", "K", "Sze", "Cs", "P", "Szo", "V", "Ü"];
+  var NMODES = [{ k: "h", t: "Fűtés" }, { k: "c", t: "Hűtés" }, { k: "d", t: "Párátl." }, { k: "o", t: "Ki" }];
+  var NFANS = [{ k: "a", t: "Auto" }, { k: "l", t: "Alacs." }, { k: "m", t: "Közep." }, { k: "h", t: "Magas" }];
+  var NMAX = 12;
+  function napParse(str) {
+    var out = [];
+    String(str || "").split(";").forEach(function (p) {
+      var a = p.split(","); if (a.length !== 6) return;
+      var d = +a[0]; if (!(d > 0 && d < 256)) return;
+      var q = function (x) { x = ("0000" + x).slice(-4); return x.slice(0, 2) + ":" + x.slice(2); };
+      out.push({ d: d, s: q(a[1]), e: q(a[2]), m: a[3], t: +a[4] || 22, f: a[5] });
+    });
+    return out.slice(0, NMAX);
+  }
+  function napStr() {
+    return S.slots.map(function (x) { return [x.d, x.s.replace(":", ""), x.e.replace(":", ""), x.m, x.t, x.f].join(","); }).join(";");
+  }
+  function opts(list, cur) { return list.map(function (o) { return '<option value="' + o.k + '"' + (String(o.k) === String(cur) ? " selected" : "") + ">" + o.t + "</option>"; }).join(""); }
+  function napNote(t) { var m = $("nm"); if (m) m.textContent = t || ""; }
+  // Kivételek: ünnepnap / szabadnap (u) és távollét (t): "tip,ÉÉÉÉHHNN,ÉÉÉÉHHNN,y|x"
+  function dFmt(x) { x = String(x); return x.slice(0, 4) + "-" + x.slice(4, 6) + "-" + x.slice(6, 8); }
+  function kivParse(str) {
+    var out = [];
+    String(str || "").split(";").forEach(function (p) {
+      var a = p.split(","); if (a.length !== 4 || (a[0] !== "u" && a[0] !== "t")) return;
+      out.push({ t: a[0], a: dFmt(a[1]), b: dFmt(a[2]), y: a[3] === "y" });
+    });
+    return out.slice(0, 10);
+  }
+  function kivStr() {
+    return S.kivList.map(function (x) { return [x.t, x.a.replace(/-/g, ""), x.b.replace(/-/g, ""), x.y ? "y" : "x"].join(","); }).join(";");
+  }
+  // ---- Napi görbe: hogyan fog működni a kiválasztott napon (a szerkesztett, még el nem mentett programból) ----
+  function tmin(t) { return /^\d\d:\d\d$/.test(t) ? +t.slice(0, 2) * 60 + +t.slice(3, 5) : -1; }
+  // ugyanaz a szabály, mint az eszközön: átfedésnél a legutóbb kezdődött szakasz érvényes (naptar.h)
+  function gActiveIdx(ma, ty, min) {
+    var best = -1, bel = 1e9;
+    S.slots.forEach(function (x, i) {
+      var s0 = tmin(x.s), e0 = tmin(x.e); if (s0 < 0 || e0 < 0 || s0 === e0) return;
+      var today = (x.d & ma) !== 0, yest = (x.d & ty) !== 0, on;
+      if (s0 < e0) on = today && min >= s0 && min < e0; else on = (today && min >= s0) || (yest && min < e0);
+      if (!on) return;
+      var el = (min - s0 + 1440) % 1440; if (el < bel) { bel = el; best = i; }
+    });
+    return best;
+  }
+  function kivToday() {
+    var n = new Date(), z = function (x) { return ("0" + x).slice(-2); }, ymd = n.getFullYear() + "-" + z(n.getMonth() + 1) + "-" + z(n.getDate()), r = 0;
+    S.kivList.forEach(function (k) {
+      if (!k.a || !k.b) return;
+      var hit;
+      if (!k.y) hit = ymd >= k.a && ymd <= k.b;
+      else { var c = ymd.slice(5), a = k.a.slice(5), b = k.b.slice(5); hit = a <= b ? (c >= a && c <= b) : (c >= a || c <= b); }
+      if (hit) { if (k.t === "t") r = "t"; else if (r !== "t") r = "u"; }
+    });
+    return r;
+  }
+  var GCOL = { h: "#ff9a4d", c: "#5aaeff", d: "#3ecf9a", o: "#9a9aa5" };
+  function drawGraph() {
+    var tabs = $("gtabs"), svg = $("gsvg"); if (!tabs || !svg) return;
+    var now = new Date(), wdToday = (now.getDay() + 6) % 7, kt = kivToday();
+    if (S.gDay === null) S.gDay = kt === "u" ? 7 : wdToday;
+    tabs.innerHTML = DN.map(function (n, j) { return '<button data-gd="' + j + '" class="' + (j === S.gDay ? "sel" : "") + (j === (kt === "u" ? 7 : wdToday) ? " today" : "") + '">' + n + "</button>"; }).join("");
+    var tab = S.gDay, ma = tab === 7 ? 128 : (1 << tab), ty = tab === 7 ? 0 : (1 << ((tab + 6) % 7));
+    var segs = [], cur = null;
+    for (var m = 0; m < 1440; m++) {
+      var k = gActiveIdx(ma, ty, m);
+      if (cur && cur.k === k) { cur.e = m + 1; continue; }
+      cur = { k: k, s: m, e: m + 1 }; segs.push(cur);
+    }
+    var L = 34, R = 332, T = 16, B = 172, W = 340, H = 200;
+    var X = function (m) { return L + (R - L) * m / 1440; }, Y = function (t) { return B - (B - T) * (t - 10) / 20; };
+    var hm = function (m) { if (m === 1440) return "24:00"; m = m % 1440; return ("0" + Math.floor(m / 60)).slice(-2) + ":" + ("0" + m % 60).slice(-2); };
+    var h = "";
+    for (var t = 10; t <= 30; t += 5) h += '<line x1="' + L + '" x2="' + R + '" y1="' + Y(t) + '" y2="' + Y(t) + '" stroke="var(--line)" stroke-width="1"/><text x="' + (L - 5) + '" y="' + (Y(t) + 3) + '" text-anchor="end" font-size="9" fill="var(--mut)">' + t + '</text>';
+    for (var q = 0; q <= 24; q += 3) h += '<line x1="' + X(q * 60) + '" x2="' + X(q * 60) + '" y1="' + B + '" y2="' + (B + 4) + '" stroke="var(--mut)"/><text x="' + X(q * 60) + '" y="' + (B + 14) + '" text-anchor="middle" font-size="9" fill="var(--mut)">' + q + '</text>';
+    var prevY = null, abs = kt === "t" && tab === (kt === "u" ? 7 : wdToday);
+    if (abs) {
+      h += '<line x1="' + L + '" x2="' + R + '" y1="' + Y(S.tavho) + '" y2="' + Y(S.tavho) + '" stroke="' + GCOL.c + '" stroke-width="4" stroke-linecap="round"/><text x="' + ((L + R) / 2) + '" y="' + (Y(S.tavho) - 6) + '" text-anchor="middle" font-size="10" fill="var(--fg)">Távollét: fagymentes ' + S.tavho + ' °C</text>';
+    } else {
+      segs.forEach(function (g) {
+        var x0 = X(g.s), x1 = X(g.e), w = x1 - x0, sl = g.k >= 0 ? S.slots[g.k] : null;
+        var off = !sl || sl.m === "o", keep = !sl && !S.napEnd;
+        var y = off ? Y(10) : Y(sl.t), col = off ? GCOL.o : GCOL[sl.m] || GCOL.h;
+        if (prevY !== null && prevY !== y) h += '<line x1="' + x0 + '" x2="' + x0 + '" y1="' + prevY + '" y2="' + y + '" stroke="var(--mut)" stroke-width="1"/>';
+        prevY = y;
+        h += '<line x1="' + x0 + '" x2="' + x1 + '" y1="' + y + '" y2="' + y + '" stroke="' + col + '" stroke-width="4" stroke-linecap="butt"' + (keep ? ' stroke-dasharray="3 4"' : "") + '/>';
+        var lab = keep ? "nem vált" : (off ? "Ki" : sl.t + " °C");
+        if (w >= 62 && !off) h += '<text x="' + (x0 + w / 2) + '" y="' + (y - 16) + '" text-anchor="middle" font-size="9" fill="var(--mut)">' + hm(g.s) + "–" + hm(g.e) + '</text><text x="' + (x0 + w / 2) + '" y="' + (y - 6) + '" text-anchor="middle" font-size="11" font-weight="700" fill="var(--fg)">' + lab + "</text>";
+        else if (w >= 22) h += '<text x="' + (x0 + w / 2) + '" y="' + (y - 6) + '" text-anchor="middle" font-size="' + (off ? 9 : 10) + '" fill="var(--fg)">' + (w >= 34 || !off ? lab : "") + "</text>";
+      });
+    }
+    if (tab === wdToday || (tab === 7 && kt === "u")) {
+      var nm = now.getHours() * 60 + now.getMinutes();
+      h += '<line x1="' + X(nm) + '" x2="' + X(nm) + '" y1="' + T + '" y2="' + B + '" stroke="var(--acc)" stroke-width="1.5" stroke-dasharray="3 3"/>';
+      if (S.cur !== null && !isNaN(S.cur)) h += '<circle cx="' + X(nm) + '" cy="' + Y(Math.min(30, Math.max(10, S.cur))) + '" r="3.5" fill="#f0b81f" stroke="#fff" stroke-width="1"/>';
+    }
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.innerHTML = h;
+    var cap = $("gcap");
+    if (cap) cap.textContent = (kt === "t" ? "Ma távollét van beállítva: a heti program szünetel. " : (kt === "u" ? "Ma ünnepnap van: az Ü fül a mai menet. " : "")) + "A görbe a szerkesztett (még el nem mentett) programot mutatja. Pont: a mért hőfok, szaggatott vonal: a mostani idő.";
+  }
+
+  function bls(v) { v = Math.round(Number(v)); return v <= 0 ? "mindig be" : (v >= 60 ? Math.floor(v / 60) + " p " + (v % 60 ? v % 60 + " mp" : "") : v + " mp"); }
+
+  // Az eszköz ideje (SNTP). A helyi oldalon a gép órájához is hasonlítjuk: 3 percnél nagyobb eltérésnél figyelmeztet.
+  function showTime() {
+    var t = S.ido || "", ok = /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(t), txt, bad = false;
+    if (!t) { txt = ""; }
+    else if (!ok) { txt = "Eszköz ideje: nincs szinkron"; bad = true; }
+    else {
+      txt = "Eszköz ideje: " + t;
+      if (!window.TAVOLI) {
+        var d = new Date(+t.slice(0, 4), +t.slice(5, 7) - 1, +t.slice(8, 10), +t.slice(11, 13), +t.slice(14, 16));
+        if (Math.abs(Date.now() - d.getTime()) > 180000) { txt += " (eltér a gép idejétől)"; bad = true; }
+      }
+    }
+    if (S.akku !== null && !isNaN(S.akku)) txt += (txt ? " · " : "") + "Akku: " + Math.round(S.akku) + " %";
+    [].forEach.call(document.querySelectorAll("#tm,.tm2"), function (e) { e.textContent = txt; e.style.color = bad ? "var(--bad)" : ""; });
+  }
+  function renderNap() {
+    var el = $("nap"); if (!el) return;
+    var tl = [];
+    for (var h = 17; h <= 30; h++) tl.push({ k: h, t: h + " °C" });
+    var h2 = '<div class="row"><h2 class="ttl" style="margin:0">Naptár</h2><button class="tog' + (S.napOn ? " on" : "") + '" id="ntg" aria-label="Naptár be/ki"></button></div>';
+    h2 += '<div class="cap tm2"></div>';
+    h2 += '<div style="margin-top:12px"><div class="dys" id="gtabs"></div><svg id="gsvg" width="100%" style="display:block;margin-top:6px;max-width:520px"></svg><div class="cap" id="gcap"></div></div>';
+    h2 += '<div class="cap">' + (S.napOn ? "A program szakaszváltáskor átállítja a klímát; köztes időben a kézi beállítás marad." : "Kikapcsolva: a program nem állít semmit.") + '</div>';
+    if (!S.slots.length) h2 += '<div class="cap" style="margin-top:10px">Még nincs szakasz. Adj hozzá egyet.</div>';
+    S.slots.forEach(function (x, i) {
+      var dys = DN.map(function (n, j) { return '<button data-i="' + i + '" data-day="' + j + '" class="' + ((x.d >> j) & 1 ? "sel" : "") + '">' + n + "</button>"; }).join("");
+      h2 += '<div class="ns"><div class="dys">' + dys + '</div>' +
+        '<div class="nx"><button data-i="' + i + '" data-pre="31">Hétköznap</button><button data-i="' + i + '" data-pre="224">Hétvége + ünnep</button><button data-i="' + i + '" data-pre="255">Minden nap</button></div>' +
+        '<div class="nf nf2"><label>Kezdés<input type="time" data-i="' + i + '" data-f="s" value="' + x.s + '"></label><label>Vége<input type="time" data-i="' + i + '" data-f="e" value="' + x.e + '"></label></div>' +
+        (x.s && x.e && x.e < x.s ? '<div class="cap" style="margin-top:6px">Éjfélen átnyúlik: másnap ' + x.e + '-ig tart.</div>' : "") +
+        '<div class="nf nf3"><label>Mód<select data-i="' + i + '" data-f="m">' + opts(NMODES, x.m) + '</select></label>' +
+        '<label>Hőfok<select data-i="' + i + '" data-f="t"' + (x.m === "o" ? " disabled" : "") + ">" + opts(tl, x.t) + '</select></label>' +
+        '<label>Vent.<select data-i="' + i + '" data-f="f"' + (x.m === "o" ? " disabled" : "") + ">" + opts(NFANS, x.f) + '</select></label></div>' +
+        '<div class="nx"><button class="del" data-i="' + i + '" data-del="1">Törlés</button></div></div>';
+    });
+    h2 += '<div class="nx" style="margin-top:12px"><button id="nadd"' + (S.slots.length >= NMAX ? " disabled" : "") + '>+ Új szakasz</button><button id="nsave"' + (S.napDirty ? "" : " disabled") + '>Mentés</button></div>';
+    h2 += '<h2 class="ttl" style="margin:18px 0 4px">Kivételek</h2><div class="cap">Szabadnap: a napra az „Ü” jelű szakaszok vonatkoznak. Távollét: a heti program szünetel, a klíma fagymentesen fűt.</div>';
+    S.kivList.forEach(function (x, i) {
+      h2 += '<div class="ns"><div class="nf"><label>Típus<select data-k="' + i + '" data-g="t">' + opts([{ k: "u", t: "Szabadnap / ünnepnap" }, { k: "t", t: "Távollét" }], x.t) + '</select></label></div>' +
+        '<div class="nf nf2"><label>Mettől<input type="date" data-k="' + i + '" data-g="a" value="' + x.a + '"></label><label>Meddig (az is benne van)<input type="date" data-k="' + i + '" data-g="b" value="' + x.b + '"></label></div>' +
+        '<div class="nf"><label class="ck"><input type="checkbox" data-k="' + i + '" data-g="y"' + (x.y ? " checked" : "") + '>Minden évben ismétlődik</label></div>' +
+        '<div class="nx"><button class="del" data-k="' + i + '" data-kdel="1">Törlés</button></div></div>';
+    });
+    var tl2 = []; for (var th = 5; th <= 20; th++) tl2.push({ k: th, t: th + " °C" });
+    h2 += '<div class="nx" style="margin-top:12px"><button id="kadd"' + (S.kivList.length >= 10 ? " disabled" : "") + '>+ Új kivétel</button><button id="ksave"' + (S.kivDirty ? "" : " disabled") + '>Kivételek mentése</button></div>';
+    h2 += '<div class="nf" style="margin-top:10px"><label>Távollét hőfok (fagymentes)<select id="tvh">' + opts(tl2, S.tavho) + '</select></label></div>';
+    h2 += '<div class="row" style="margin-top:14px"><span style="font-size:14px">Szakasz végén kikapcsol</span><button class="tog' + (S.napEnd ? " on" : "") + '" id="nend" aria-label="Szakasz végén kikapcsol"></button></div>';
+    h2 += '<div class="msg" id="nm"></div>';
+    el.innerHTML = h2;
+    showTime(); drawGraph();
+    $("ntg").onclick = function () { S.napOn = !S.napOn; render(); post(S.ent.napSw, S.napOn ? "turn_on" : "turn_off"); };
+    $("nend").onclick = function () { S.napEnd = !S.napEnd; render(); post(S.ent.napEnd, S.napEnd ? "turn_on" : "turn_off"); };
+    $("nadd").onclick = function () {
+      if (S.slots.length >= NMAX) return;
+      S.slots.push({ d: 31, s: "06:00", e: "08:00", m: "h", t: 22, f: "a" }); S.napDirty = true; renderNap();
+    };
+    $("nsave").onclick = function () {
+      for (var i = 0; i < S.slots.length; i++) {
+        var x = S.slots[i];
+        if (!/^\d\d:\d\d$/.test(x.s) || !/^\d\d:\d\d$/.test(x.e)) { napNote("A " + (i + 1) + ". szakaszban hiányzik az idő."); return; }
+        if (x.s === x.e) { napNote("A " + (i + 1) + ". szakasz kezdése és vége azonos."); return; }
+      }
+      if (!S.ent.napTxt) { napNote("Az eszköz még nem küldte a program adatait, próbáld újra."); return; }
+      var v = napStr();
+      napNote("Mentés…");
+      post(S.ent.napTxt, "set", { value: v }).then(function (r) {
+        if (r && r.ok === false) { napNote("Hiba (" + r.status + ")."); return; }
+        S.nap = v; S.napDirty = false; renderNap(); napNote("Elmentve.");
+      }).catch(function () { napNote("Nem sikerült elérni az eszközt."); });
+    };
+    $("tvh").onchange = function () { S.tavho = +this.value; post(S.ent.napTav, "set", { value: this.value }); };
+    $("kadd").onclick = function () {
+      if (S.kivList.length >= 10) return;
+      var n = new Date(), z = function (x) { return ("0" + x).slice(-2); }, d = n.getFullYear() + "-" + z(n.getMonth() + 1) + "-" + z(n.getDate());
+      S.kivList.push({ t: "u", a: d, b: d, y: false }); S.kivDirty = true; renderNap();
+    };
+    $("ksave").onclick = function () {
+      for (var i = 0; i < S.kivList.length; i++) {
+        var x = S.kivList[i];
+        if (!x.a || !x.b) { napNote("A " + (i + 1) + ". kivételben hiányzik a dátum."); return; }
+        if (x.b < x.a && !x.y) { napNote("A " + (i + 1) + ". kivételben a „Meddig” korábbi a „Mettől” napnál."); return; }
+      }
+      if (!S.ent.napKiv) { napNote("Az eszköz még nem küldte a kivételek adatait, próbáld újra."); return; }
+      var v = kivStr(); napNote("Mentés…");
+      post(S.ent.napKiv, "set", { value: v }).then(function (r) {
+        if (r && r.ok === false) { napNote("Hiba (" + r.status + ")."); return; }
+        S.kiv = v; S.kivDirty = false; renderNap(); napNote("Kivételek elmentve.");
+      }).catch(function () { napNote("Nem sikerült elérni az eszközt."); });
+    };
+    el.onclick = function (e) {
+      var b = e.target.closest("button"); if (!b) return;
+      if (b.dataset.gd !== undefined) { S.gDay = +b.dataset.gd; drawGraph(); return; }
+      if (b.dataset.k !== undefined) { if (b.dataset.kdel) { S.kivList.splice(+b.dataset.k, 1); S.kivDirty = true; renderNap(); } return; }
+      if (b.dataset.i === undefined) return;
+      var x = S.slots[+b.dataset.i]; if (!x) return;
+      if (b.dataset.del) S.slots.splice(+b.dataset.i, 1);
+      else if (b.dataset.day !== undefined) { x.d ^= (1 << +b.dataset.day); if (!x.d) x.d = (1 << +b.dataset.day); }
+      else if (b.dataset.pre) x.d = +b.dataset.pre;
+      else return;
+      S.napDirty = true; renderNap();
+    };
+    el.onchange = function (e) {
+      var t = e.target;
+      if (t.dataset.g !== undefined) {
+        var kx = S.kivList[+t.dataset.k]; if (!kx) return;
+        kx[t.dataset.g] = t.dataset.g === "y" ? t.checked : t.value;
+        if (t.dataset.g === "a" && (!kx.b || kx.b < kx.a)) kx.b = kx.a;
+        S.kivDirty = true; renderNap(); return;
+      }
+      if (t.dataset.f === undefined) return;
+      var x = S.slots[+t.dataset.i]; if (!x) return;
+      x[t.dataset.f] = t.dataset.f === "t" ? +t.value : t.value;
+      S.napDirty = true; if (t.dataset.f === "m") renderNap(); else { var sv = $("nsave"); if (sv) sv.disabled = false; drawGraph(); }
+    };
+  }
+
+  function fsg(v) { v = Number(v); return (v > 0 ? "+" : "") + v.toFixed(1); }
   function renderService(soft) {
     var el = $("svc");
     if (!el) return;
@@ -312,19 +599,31 @@
     }
     if (soft && $("hy")) {   // csak az értéket frissítjük, hogy a csúszka ne ugráljon húzás közben
       if (document.activeElement !== $("hy")) { $("hy").value = S.hyst; $("hyv").textContent = Math.round(S.hyst) + " °C"; }
+      if ($("bl") && document.activeElement !== $("bl")) { $("bl").value = S.hatt; $("blv").textContent = bls(S.hatt); }
+      if ($("kr") && document.activeElement !== $("kr")) { $("kr").value = S.kor; $("krv").textContent = fsg(S.kor) + " °C"; }
       return;
     }
-    var Hy = S.ent.hyst || {};
+    var Hy = S.ent.hyst || {}, Kr = S.ent.kor || {}, Bl = S.ent.hatt || {};
     el.innerHTML = '<h2 class="ttl" style="margin:0">Szerviz</h2>' +
+      '<div class="sl"><div class="row"><span>Hőmérséklet finomhangolás</span><span id="krv">' + fsg(S.kor) + ' °C</span></div>' +
+      '<input type="range" id="kr" min="' + (Kr.min_value !== undefined ? Kr.min_value : -3) + '" max="' + (Kr.max_value || 3) + '" step="' + (Kr.step || 0.1) + '" value="' + S.kor + '">' +
+      '<div class="cap">A főfájlban megadott alap-kalibrációhoz képest állítható (±3 °C, 0,1-es lépés). Az eszköz megjegyzi; a hatás a következő mérésnél (max. 15 s) látszik.</div></div>' +
       '<div class="sl"><div class="row"><span>Hiszterézis</span><span id="hyv">' + Math.round(S.hyst) + ' °C</span></div>' +
-      '<input type="range" id="hy" min="' + (Hy.min_value !== undefined ? Hy.min_value : 0) + '" max="' + (Hy.max_value || 3) + '" step="' + (Hy.step || 1) + '" value="' + S.hyst + '">' +
+      '<input type="range" id="hy" min="' + (Hy.min_value !== undefined ? Hy.min_value : 0) + '" max="' + (Hy.max_value || 10) + '" step="' + (Hy.step || 1) + '" value="' + S.hyst + '">' +
       '<div class="cap">Ennyivel a cél alá (fűtés) vagy fölé (hűtés) kell kerülni, hogy a jelzés újra „aktív” legyen. Az eszköz megjegyzi.</div></div>' +
+      '<div class="sl"><div class="row"><span>Háttérfény ideje</span><span id="blv">' + bls(S.hatt) + '</span></div>' +
+      '<input type="range" id="bl" min="' + (Bl.min_value !== undefined ? Bl.min_value : 0) + '" max="' + (Bl.max_value || 300) + '" step="' + (Bl.step || 5) + '" value="' + S.hatt + '">' +
+      '<div class="cap">Ennyi idő után alszik ki a kijelző háttérfénye (0 = mindig világít). A BOOT gomb bármely mozdulata felkapcsolja. Az eszköz megjegyzi.</div></div>' +
       '<details class="lg" id="lgd"><summary>Napló (rendszeresemények)</summary>' +
       '<div class="lgc"><select id="lgl" aria-label="Szűrés"><option value="0">Minden</option><option value="2">Figyelmeztetés és hiba</option></select><button id="lgx">Törlés</button></div>' +
       '<pre class="lgp" id="lgp"></pre></details>' +
       '<div class="gap" style="margin-top:16px"><button class="wide" id="ota">OTA frissítés fájl választása</button>' +
       '<input type="file" id="otaf" accept=".bin" hidden><div class="msg" id="otam"></div>' +
       '<button class="wide" id="lock">Zárolás</button></div>';
+    $("kr").oninput = function () { $("krv").textContent = fsg(this.value) + " °C"; };
+    $("kr").onchange = function () { S.kor = Number(this.value); post(S.ent.kor, "set", { value: this.value }); };
+    $("bl").oninput = function () { $("blv").textContent = bls(this.value); };
+    $("bl").onchange = function () { S.hatt = Number(this.value); post(S.ent.hatt, "set", { value: this.value }); };
     $("hy").oninput = function () { $("hyv").textContent = Math.round(this.value) + " °C"; };
     $("hy").onchange = function () { S.hyst = Number(this.value); post(S.ent.hyst, "set", { value: this.value }); render(); };
     $("lgl").value = String(S.logMin);
@@ -412,8 +711,26 @@
       var akt = n.indexOf("aktív") >= 0;
       if (n.indexOf("hőm") >= 0 && (akt || !S.curAkt)) { S.ent.cur = d; S.cur = v; if (akt) S.curAkt = true; }
       else if (n.indexOf("pára") >= 0 && (akt || !S.humAkt)) { S.ent.hum = d; S.hum = v; if (akt) S.humAkt = true; }
+      else if (n.indexOf("akku") >= 0 && n.indexOf("töltött") >= 0) { S.akku = isNaN(v) ? null : v; }
+    } else if (dom === "text_sensor" && n.indexOf("ideje") >= 0) {
+      S.ido = String(d.state || d.value || "");
     } else if (dom === "text_sensor" && n.indexOf("hatás") >= 0) {
       S.fb = d.state || d.value || "";   // hatás-visszajelzés (csak tájékoztató)
+    } else if (dom === "switch" && n.indexOf("naptár") >= 0) {
+      var sw = d.value === undefined ? d.state === "ON" : !!d.value;
+      if (n.indexOf("végén") >= 0) { S.ent.napEnd = d; S.napEnd = sw; } else { S.ent.napSw = d; S.napOn = sw; }
+    } else if (dom === "text" && n.indexOf("naptár") >= 0) {
+      var tv = String(d.value !== undefined && d.value !== null ? d.value : (d.state || ""));
+      if (n.indexOf("kivétel") >= 0) { S.ent.napKiv = d; S.kiv = tv; } else { S.ent.napTxt = d; S.nap = tv; }
+    } else if (dom === "number" && n.indexOf("távollét") >= 0) {
+      var tvh = d.value === undefined ? parseFloat(d.state) : Number(d.value);
+      S.ent.napTav = d; if (!isNaN(tvh)) S.tavho = tvh;
+    } else if (dom === "number" && n.indexOf("finomhangol") >= 0) {
+      var kv2 = d.value === undefined ? parseFloat(d.state) : (d.value === null ? NaN : Number(d.value));
+      S.ent.kor = d; if (!isNaN(kv2)) S.kor = kv2;
+    } else if (dom === "number" && n.indexOf("háttérfény") >= 0) {
+      var bv = d.value === undefined ? parseFloat(d.state) : (d.value === null ? NaN : Number(d.value));
+      S.ent.hatt = d; if (!isNaN(bv)) S.hatt = bv;
     } else if (dom === "number" && n.indexOf("hiszter") >= 0) {
       var hv = d.value === undefined ? parseFloat(d.state) : (d.value === null ? NaN : Number(d.value));
       S.ent.hyst = d; if (!isNaN(hv)) S.hyst = hv;
